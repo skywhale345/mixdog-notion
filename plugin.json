@@ -1,0 +1,18 @@
+{
+  "name": "mixdog-notion",
+  "version": "0.1.0",
+  "description": "Token-efficient, concurrency-safe Notion Markdown MCP server, fetch-unwrapping hook, and DPAPI token manager for AI agents.",
+  "mcpServers": {
+    "doc": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["${MIXDOG_PLUGIN_ROOT}/server/mcp_server.py"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "MIXDOG_PLUGIN_ROOT": "${MIXDOG_PLUGIN_ROOT}",
+        "MIXDOG_PLUGIN_DATA": "${MIXDOG_PLUGIN_DATA}"
+      }
+    }
+  }
+}

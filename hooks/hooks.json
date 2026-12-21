@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "notion-fetch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["${MIXDOG_PLUGIN_ROOT}/scripts/hook_post_fetch.py"],
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
