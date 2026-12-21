@@ -77,6 +77,9 @@ python -X dev -m unittest discover -s tests -p "test_*.py" -v
 mixdog-notion/
 ├── plugin.json               # Mixdog 플러그인 매니페스트 및 stdio MCP 선언
 ├── hooks/hooks.json          # PostToolUse (notion-fetch$) 훅 선언
+├── skills/mixdog-notion/     # Notion 입출력 운영·오류 복구·임베드 교체 스킬
+│   ├── SKILL.md
+│   └── references/mcp-operations.md
 ├── scripts/
 │   ├── auth.py               # DPAPI 토큰 등록·확인·삭제 CLI
 │   └── hook_post_fetch.py    # notion-fetch 언래핑·아웃라인 훅
