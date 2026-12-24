@@ -21,9 +21,9 @@ from server.store import StateStore  # noqa: E402
 from server.tools import NotionTools, finalize_output  # noqa: E402
 
 SERVER_NAME = "mixdog-notion"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
-INSTRUCTIONS = "Use first for Notion page read/edit/create (outline, 3-way merge); search/DB -> mcp__notion."
+INSTRUCTIONS = "Use first for Notion pages & files (read/edit/create/attach); search/DB -> mcp__notion."
 
 _S = {"type": "string"}
 _B = {"type": "boolean"}
@@ -100,6 +100,36 @@ TOOLS = [
                 "title": _S,
                 "markdown": _S,
                 "file": _s("Local Markdown file"),
+            },
+        },
+    },
+    {
+        "name": "notion_file",
+        "description": "Download, replace, or insert page files (HTML embeds, images, PDFs).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["page", "action"],
+            "properties": {
+                "page": _S,
+                "action": {"type": "string", "enum": ["download", "replace", "insert"]},
+                "rev": _s("Base rev (required for replace/insert)"),
+                "targets": {"type": "array", "items": _S,
+                            "description": "download: handles, 8hex keys, block IDs, or filenames (omit=all)"},
+                "dest": _s("download: destination dir (default plugin downloads dir)"),
+                "files": {
+                    "type": "array",
+                    "description": "replace: [{target,path,name?}]; insert: [{path,type?,after?,name?}]",
+                    "items": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "target": _S, "path": _S,
+                            "type": {"type": "string", "enum": ["embed", "file", "image", "pdf", "audio", "video"]},
+                            "after": _S, "name": _S,
+                        },
+                    },
+                },
+                "preview": _b("replace/insert: dry run (validate files, rev, targets)"),
             },
         },
     },

@@ -1,20 +1,32 @@
-"""``notion_read`` / ``notion_edit`` / ``notion_create`` orchestration over the core modules."""
+"""``notion_read`` / ``notion_edit`` / ``notion_create`` / ``notion_file`` orchestration over the core modules."""
 
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import urllib.parse
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from .auth import TokenError, format_auth_error, format_not_found_error, redact_secrets, summarize_identity
-from .client import NotionAPIError, NotionNotFoundError, PatchUncertainError
+from .client import NotionAPIError, NotionNotFoundError, PatchUncertainError, WriteUncertainError
 from .compiler import CompileError, compile_patches, materialize_step
-from .handles import UnknownHandleError, canonicalize_markdown, normalize_newlines, redact_signed_urls
+from .handles import (
+    HANDLE_RE,
+    FileRef,
+    UnknownHandleError,
+    canonicalize_markdown,
+    is_signed_url,
+    normalize_newlines,
+    parse_file_url,
+    redact_signed_urls,
+    sanitize_name,
+)
 from .lint import LintError, ensure_clean
 from .locks import LockTimeoutError, PageLock
 from .merge import OpError, apply_ops, diff_blocks, three_way_merge
@@ -49,9 +61,47 @@ _DB_ERROR_RE = re.compile(r"database|data[_ ]?source", re.IGNORECASE)
 DB_PARENT_MESSAGE = ("DB_PARENT_USE_NATIVE: parent is a database/data source; create rows with "
                      "mcp__notion__notion-create-pages.")
 
+FILE_BLOCK_TYPES = ("embed", "file", "image", "pdf", "audio", "video")
+UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+UPLOAD_NAME_MAX_BYTES = 900
+APPEND_MAX_CHILDREN = 100
+LOCAL_NAME_MAX = 120
+# Notion's 429 window lasts up to 60 s; giving up earlier would leave a batch half applied.
+ROLLBACK_COOLDOWN_WAIT_SEC = 65.0
+DOWNLOAD_TRUNCATED_MARKER = "\n[truncated: attachment list exceeded the 45,000-char output ceiling]"
+DEFAULT_CONTENT_TYPE = "application/octet-stream"
+# Never fall back to mimetypes: it reads the Windows registry, where Office or editors remap types.
+# Unlisted extensions are sent as octet-stream and Notion resolves them from the file name.
+CONTENT_TYPES = {
+    ".html": "text/html", ".htm": "text/html", ".pdf": "application/pdf",
+    ".md": "text/markdown", ".markdown": "text/markdown", ".txt": "text/plain", ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values", ".json": "application/json", ".xml": "application/xml",
+    ".css": "text/css", ".yaml": "text/yaml", ".yml": "text/yaml", ".zip": "application/zip",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
+    ".svg": "image/svg+xml", ".bmp": "image/bmp", ".tif": "image/tiff", ".tiff": "image/tiff",
+    ".heic": "image/heic", ".ico": "image/vnd.microsoft.icon", ".avif": "image/avif", ".apng": "image/apng",
+    ".mp3": "audio/mpeg", ".mpga": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+    ".opus": "audio/ogg", ".m4a": "audio/mp4", ".m4b": "audio/mp4", ".aac": "audio/aac", ".adts": "audio/aac",
+    ".flac": "audio/x-flac", ".weba": "audio/webm", ".mid": "audio/midi", ".midi": "audio/midi",
+    ".wma": "audio/x-ms-wma",
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".qt": "video/quicktime",
+    ".webm": "video/webm", ".avi": "video/x-msvideo", ".mpeg": "video/mpeg", ".ogv": "video/ogg",
+    ".flv": "video/x-flv", ".f4v": "video/x-f4v", ".wmv": "video/x-ms-wmv", ".asf": "video/x-ms-asf",
+    ".amv": "video/x-amv", ".3gp": "video/3gpp", ".3g2": "video/3g2",
+    ".mkv": DEFAULT_CONTENT_TYPE,  # a video, but Notion's MIME list has no video/x-matroska
+}
+_BLOCK_ID_RE = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_LOCAL_NAME_BAD_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
+_RESERVED_NAME_RE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\s*(?:\..*)?", re.IGNORECASE)
+_UPLOAD_NAME_BAD_RE = re.compile(r"[/\\\x00-\x1f\x7f]")
+
 
 class ToolError(Exception):
     """Expected tool failure; the message starts with an UPPER_CASE code."""
+
+
+class _UnidentifiedBlocksError(ToolError):
+    """Blocks were inserted but the response does not say which ones."""
 
 
 class _RaceError(Exception):
@@ -135,6 +185,127 @@ def _looks_like_database(ref: str) -> bool:
     return False
 
 
+def _bare_id(value: Any) -> str:
+    return str(value or "").replace("-", "").lower()
+
+
+def _dashed_id(value: str) -> str:
+    return str(uuid.UUID(value))
+
+
+def _content_type(name: str) -> str:
+    return CONTENT_TYPES.get(Path(name).suffix.lower(), DEFAULT_CONTENT_TYPE)
+
+
+def _infer_block_type(name: str) -> str:
+    if Path(name).suffix.lower() == ".mkv":
+        return "video"
+    known = _content_type(name)
+    if known == "text/html":
+        return "embed"
+    if known == "application/pdf":
+        return "pdf"
+    family = known.split("/", 1)[0]
+    return family if family in ("image", "audio", "video") else "file"
+
+
+def _local_name(name: str) -> str:
+    """A single safe Windows path component for a remote file name."""
+    cleaned = _LOCAL_NAME_BAD_RE.sub("_", name).strip().rstrip(" .") or "file"
+    if len(cleaned) > LOCAL_NAME_MAX:
+        ext = Path(cleaned).suffix[:20]
+        cleaned = cleaned[:LOCAL_NAME_MAX - len(ext)].rstrip(" .") + ext
+    return f"_{cleaned}" if _RESERVED_NAME_RE.fullmatch(cleaned) else cleaned
+
+
+def _handle_key(handle: str) -> str:
+    return HANDLE_RE.fullmatch(handle).group(1)
+
+
+def _block_media(block: dict) -> tuple[Optional[str], bool]:
+    """(url, hosted by Notion) of a file-backed block; embeds expose hosted files as a plain signed ``url``."""
+    body = block.get(block.get("type")) or {}
+    hosted = body.get("file")
+    if isinstance(hosted, dict) and hosted.get("url"):
+        return hosted["url"], True
+    url = body.get("url") or (body.get("external") or {}).get("url")
+    return url, block.get("type") == "embed" and bool(url) and is_signed_url(url)
+
+
+def _hosted_ref(url: str, block_id: str) -> Optional[FileRef]:
+    """File reference for a block API URL, which lacks the ``#notion_record`` part that keys Markdown handles."""
+    parts = urllib.parse.urlsplit(url)
+    if not parts.fragment:
+        space_id = parts.path.lstrip("/").split("/", 1)[0]
+        url = f"{url}#notion_record=block.{_dashed_id(block_id)}.{space_id}"
+    return parse_file_url(url)
+
+
+def _write_uncertain(exc: Exception) -> bool:
+    return isinstance(exc, WriteUncertainError) or (getattr(exc, "status", None) or 0) >= 500
+
+
+def _listing(handles) -> str:
+    return "\n".join(handles) if handles else "(none)"
+
+
+@dataclass
+class _LocalFile:
+    path: Path
+    name: str
+    size: int
+    content_type: str
+    target: Optional[str] = None
+    block_type: str = "file"
+    position: str = "end"
+    upload_id: str = ""
+    media_type: str = "file"
+
+    def require_compatible(self, block_type: str) -> None:
+        if block_type not in ("embed", "file", self.media_type):
+            raise ToolError(f"INVALID_ARGS: {self.name} ({self.content_type}) is not compatible with block type "
+                            f"{block_type}")
+
+    def read(self) -> bytes:
+        try:
+            content = self.path.read_bytes()
+        except OSError as exc:
+            raise ToolError(f"FILE_READ_ERROR: cannot read {self.path} ({exc})") from None
+        if len(content) != self.size:
+            raise ToolError(f"FILE_READ_ERROR: {self.path} changed while it was being uploaded")
+        return content
+
+
+@dataclass
+class _Replacement:
+    file: _LocalFile
+    block_id: str
+    handle: str
+    block_type: str
+    url: Optional[str]
+    hosted: bool
+    label: Optional[str] = None
+    backup: Optional[bytes] = None
+
+    @property
+    def old_name(self) -> str:
+        return urllib.parse.unquote(urllib.parse.urlsplit(self.url or "").path.rsplit("/", 1)[-1]) or "file"
+
+    def payload(self, upload_id: str, name: str) -> dict:
+        # PATCH /v1/blocks/{id} rejects an inner "type" key and preserves omitted captions.
+        body: dict[str, Any] = {"file_upload": {"id": upload_id}}
+        if self.block_type == "file":
+            body["name"] = name
+        return {self.block_type: body}
+
+    def external_payload(self) -> dict:
+        if self.block_type == "embed":
+            return {"embed": {"url": self.url}}
+        body: dict[str, Any] = {"external": {"url": self.url}}
+        if self.label:
+            body["name"] = self.label
+        return {self.block_type: body}
+
 @dataclass
 class _PushResult:
     snapshot: dict
@@ -159,7 +330,7 @@ class NotionTools:
     def call(self, name: str, arguments: Optional[dict] = None) -> tuple[str, bool]:
         """Run one tool; returns (redacted bounded text, is_error)."""
         handler = {"notion_read": self.notion_read, "notion_edit": self.notion_edit,
-                   "notion_create": self.notion_create}.get(name)
+                   "notion_create": self.notion_create, "notion_file": self.notion_file}.get(name)
         if handler is None:
             return f"UNKNOWN_TOOL: {name}", True
         args = {} if arguments is None else arguments
@@ -237,9 +408,9 @@ class NotionTools:
                                server_date=server_date.isoformat() if server_date else None, rest_access=access)
         return self.store.get_snapshot(page_id, canon.rev)
 
-    def _fetch_remote(self, page_id: str) -> dict:
+    def _fetch_remote(self, page_id: str, *, access: Optional[str] = None) -> dict:
         resp = self._page_call(page_id, self.client.get_page_markdown, page_id)
-        return self._save_rest(page_id, resp.data)
+        return self._save_rest(page_id, resp.data, access=access)
 
     def _cached_snapshot(self, page_id: str, rev: str) -> dict:
         snap = self.store.get_snapshot(page_id, rev)
@@ -248,7 +419,7 @@ class NotionTools:
                             f"notion_read(page='{page_id}') for the current rev.")
         return snap
 
-    def _current_snapshot(self, page_id: str) -> dict:
+    def _current_snapshot(self, page_id: str, *, use_cache: bool = True) -> dict:
         cached = self.store.get_latest_snapshot(page_id)
         row = self.store.get_page(page_id)
         meta = self._page_call(page_id, self.client.get_page, page_id)
@@ -257,7 +428,7 @@ class NotionTools:
         fields = {k: v for k, v in (("title", page_title(data)), ("url", data.get("url"))) if v}
         if fields:
             self.store.upsert_page(page_id, **fields)
-        if (cached and cached["source"] == "rest" and row and row["latest_rev"] == cached["rev"]
+        if (use_cache and cached and cached["source"] == "rest" and row and row["latest_rev"] == cached["rev"]
                 and self._cache_fresh(row, let, meta.date)):
             return cached
         resp = self._page_call(page_id, self.client.get_page_markdown, page_id)
@@ -722,3 +893,472 @@ class NotionTools:
         snap = self._save_rest(page_id, md_data, access="write")
         self.store.maybe_gc()
         return f"CREATED page: {page_id} | title: {title} | rev: {snap['rev']} | url: {url or '-'}"
+
+    # ------------------------------------------------------------------ notion_file
+
+    def notion_file(self, page, action, rev=None, targets=None, dest=None, files=None, preview=False) -> str:
+        if action == "download":
+            if rev or files or preview:
+                raise ToolError("INVALID_ARGS: download reads the current page; it takes only targets and dest")
+            return self._file_download(self._resolve_page(page), targets, dest)
+        if action not in ("replace", "insert"):
+            raise ToolError("INVALID_ARGS: action must be download, replace, or insert")
+        if targets or dest:
+            raise ToolError(f"INVALID_ARGS: targets and dest are for download; {action} takes rev, files, and preview")
+        if not isinstance(rev, str) or not rev.strip():
+            raise ToolError("REV_REQUIRED: pass the rev returned by notion_read or a notion_file download")
+        run = self._file_replace if action == "replace" else self._file_insert
+        page_id = self._resolve_page(page)
+        items = self._local_files(files, action)
+        args = (page_id, rev.strip(), items, bool(preview))
+        if preview:
+            return run(*args)
+        with PageLock(self.store.locks_dir, page_id, timeout_sec=LOCK_TIMEOUT_SEC):
+            return run(*args)
+
+    @staticmethod
+    def _local_files(files: Any, action: str) -> list[_LocalFile]:
+        if not isinstance(files, list) or not files:
+            raise ToolError(f"INVALID_ARGS: {action} needs a non-empty files list")
+        allowed = {"path", "name"} | ({"target"} if action == "replace" else {"type", "after"})
+        out = []
+        for n, item in enumerate(files, 1):
+            if not isinstance(item, dict):
+                raise ToolError(f"INVALID_ARGS: files[{n}] must be an object")
+            item = {k: v for k, v in item.items() if v is not None}
+            extra = sorted(set(item) - allowed)
+            if extra:
+                raise ToolError(f"INVALID_ARGS: files[{n}] has keys not used by {action}: {', '.join(extra)}")
+            required = {"path", "target"} if action == "replace" else {"path"}
+            for key in sorted(required | set(item)):
+                if not isinstance(item.get(key), str) or not item[key].strip():
+                    raise ToolError(f"INVALID_ARGS: files[{n}].{key} must be a non-empty string")
+            path = Path(item["path"])
+            name = item.get("name") or path.name
+            try:
+                name_bytes = len(name.encode("utf-8"))
+            except UnicodeEncodeError:
+                name_bytes = 0
+            if not 0 < name_bytes <= UPLOAD_NAME_MAX_BYTES or _UPLOAD_NAME_BAD_RE.search(name):
+                raise ToolError(f"INVALID_ARGS: files[{n}] file name must be 1-{UPLOAD_NAME_MAX_BYTES} UTF-8 bytes "
+                                "without path separators or control characters")
+            try:
+                if not path.is_file():
+                    raise ToolError(f"FILE_READ_ERROR: {path} does not exist or is not a regular file")
+                with open(path, "rb") as fh:
+                    size = os.fstat(fh.fileno()).st_size
+            except (OSError, ValueError) as exc:
+                raise ToolError(f"FILE_READ_ERROR: cannot read {path} ({exc})") from None
+            if size == 0:
+                raise ToolError(f"FILE_READ_ERROR: {path} is empty")
+            if size > UPLOAD_MAX_BYTES:
+                raise ToolError(f"FILE_TOO_LARGE: {path} is {size} bytes (limit {UPLOAD_MAX_BYTES})")
+            # A dot in a display name ("Map v1.2") is not a file extension.
+            typed_name = name if Path(name).suffix.lower() in CONTENT_TYPES or not path.suffix else path.name
+            media_type = _infer_block_type(typed_name)
+            block_type = item.get("type") or media_type
+            if block_type not in FILE_BLOCK_TYPES:
+                raise ToolError(f"INVALID_ARGS: files[{n}].type must be one of {', '.join(FILE_BLOCK_TYPES)}")
+            position = item.get("after", "end").strip()
+            if position not in ("end", "start"):
+                if not _BLOCK_ID_RE.fullmatch(position):
+                    raise ToolError(f"INVALID_ARGS: files[{n}].after must be 'end', 'start', or a block ID")
+                position = _dashed_id(position)
+            out.append(_LocalFile(path, name, size, _content_type(typed_name), item.get("target"), block_type,
+                                  position, media_type=media_type))
+            out[-1].require_compatible(block_type)
+        return out
+
+    @staticmethod
+    def _resolve_target(target: str, handles: dict[str, dict]) -> tuple[Optional[str], str]:
+        """(handle, 32-hex block id); the handle is None for a block ID that the page Markdown does not show."""
+        text = target.strip()
+        is_id = bool(_BLOCK_ID_RE.fullmatch(text))
+        lowered = text.lower()
+        names = {h: {info["name"], sanitize_name(info["name"])} for h, info in handles.items()}
+        for match in (
+            lambda h: h == text,
+            lambda h: _handle_key(h) == lowered,
+            lambda h: is_id and _bare_id(handles[h]["block_id"]) == _bare_id(text),
+            lambda h: text in names[h],
+            lambda h: lowered in {name.lower() for name in names[h]},
+        ):
+            found = [h for h in handles if match(h)]
+            if len(found) > 1:
+                raise ToolError(f"AMBIGUOUS_TARGET: {target!r} matches {len(found)} attachments; pass one handle:\n"
+                                + _listing(found))
+            if found:
+                return found[0], _bare_id(handles[found[0]]["block_id"])
+        if is_id:
+            return None, _bare_id(text)
+        raise ToolError(f"TARGET_NOT_FOUND: {target!r} is not an attachment of this page. Available:\n"
+                        + _listing(handles))
+
+    def _get_media_block(self, block_id: str, handles: dict[str, dict]) -> dict:
+        try:
+            block = self.client.get_block(block_id).data
+        except NotionNotFoundError:
+            raise ToolError(f"TARGET_NOT_FOUND: block {block_id} does not exist or is not shared with the "
+                            f"integration. Available:\n{_listing(handles)}") from None
+        block = block if isinstance(block, dict) else {}
+        if block.get("type") not in FILE_BLOCK_TYPES:
+            raise ToolError(f"UNSUPPORTED_BLOCK_TYPE: block {block_id} is {block.get('type')!r}, not one of "
+                            + ", ".join(FILE_BLOCK_TYPES))
+        if block.get("in_trash"):
+            raise ToolError(f"BLOCK_IN_TRASH: block {block_id} is in the trash; restore it in Notion first")
+        return block
+
+    # --- download
+
+    def _file_download(self, page_id: str, targets: Any, dest: Any) -> str:
+        if targets is not None and (not isinstance(targets, list) or not targets
+                                    or not all(isinstance(t, str) and t.strip() for t in targets)):
+            raise ToolError("INVALID_ARGS: targets must be a non-empty list of non-empty strings")
+        if dest is not None and (not isinstance(dest, str) or not dest.strip()):
+            raise ToolError("INVALID_ARGS: dest must be a non-empty directory path")
+        snap = self._current_snapshot(page_id, use_cache=False)
+        handles = {h: info for h, info in snap["handles"].items() if info["source"] != "native"}
+        found = dict(handles)
+        if targets is None:
+            chosen = list(handles)
+        else:
+            chosen = []
+            for target in targets:
+                handle, block_id = self._resolve_target(target, handles)
+                if handle is None:
+                    ref = self._fetch_ref(block_id, handles)
+                    handle = ref.handle
+                    found[handle] = ref.to_dict()
+                if handle not in chosen:
+                    chosen.append(handle)
+        local = {h: _local_name(info["name"]) for h, info in found.items()}
+        uses = Counter(name.lower() for name in local.values())
+        rows = []
+        saved = []
+
+        def failure(message: str) -> ToolError:
+            head = f"{message} [{len(saved)} of {len(chosen)} files were saved"
+            return ToolError(self._fit(head, "".join([":"] + [f"\n{p}" for p in saved]) if saved else "",
+                                       MAX_OUTPUT_UTF16, "]", DOWNLOAD_TRUNCATED_MARKER))
+
+        try:
+            root = (Path(dest) if dest is not None
+                    else self.store.downloads_dir / page_id / snap["rev"]).resolve()
+            for handle in chosen:
+                name = local[handle]
+                if uses[name.lower()] > 1:
+                    part = Path(name)
+                    name = f"{part.stem}_{_handle_key(handle)}{part.suffix}"
+                path = root / name
+                size = self.client.download_file(found[handle]["raw_url"].replace("&amp;", "&"), path)
+                saved.append(path)
+                rows.append(f"{handle}\t{_bare_id(found[handle]['block_id']) or '-'}\t{size}\t{path}")
+        except NotionAPIError as exc:
+            raise failure(f"{exc} [{handle}]") from None
+        except FileExistsError as exc:
+            raise failure(f"FILE_EXISTS: {exc}; pass a different dest or move/remove the existing file first") from None
+        except (OSError, ValueError) as exc:
+            raise failure(f"FILE_WRITE_ERROR: cannot save attachments ({exc})") from None
+        title = (self.store.get_page(page_id) or {}).get("title") or "-"
+        note = ("note: page markdown was truncated; pass explicit block IDs in targets to download omitted blocks\n"
+                if targets is None and snap["truncated"] else "")
+        head = (f"DOWNLOADED page: {page_id} | title: {title} | rev: {snap['rev']} | count: {len(rows)}\n"
+                f"{note}---\n")
+        return self._fit(head, "\n".join(rows) or "(no attachments)", MAX_OUTPUT_UTF16,
+                         marker=DOWNLOAD_TRUNCATED_MARKER)
+
+    def _fetch_ref(self, block_id: str, handles: dict[str, dict]) -> FileRef:
+        url, hosted = _block_media(self._get_media_block(block_id, handles))
+        ref = _hosted_ref(url, block_id) if hosted else None
+        if ref is None:
+            raise ToolError(f"NOT_DOWNLOADABLE: block {block_id} links to an external URL, not a file stored in Notion")
+        return ref
+
+    # --- shared by replace and insert
+
+    def _require_current(self, page_id: str, rev: str, state: str = "nothing was uploaded or written") -> dict:
+        base = self._cached_snapshot(page_id, rev)
+        remote = self._fetch_remote(page_id)
+        if remote["rev"] != rev:
+            raise ToolError(f"STALE_REV: page {page_id} changed since rev {rev}; {state}. "
+                            f"Check the diff and retry with rev='{remote['rev']}'.\n"
+                            + diff_blocks(base["canonical_md"], remote["canonical_md"]))
+        return remote
+
+    def _upload(self, name: str, content: bytes, content_type: str,
+                max_cooldown_wait_sec: Optional[float] = None) -> str:
+        try:
+            created = self.client.create_file_upload(filename=name, content_type=content_type,
+                                                     max_cooldown_wait_sec=max_cooldown_wait_sec).data
+            upload_id = created.get("id") if isinstance(created, dict) else None
+            if not isinstance(upload_id, str) or not upload_id:
+                raise ToolError(f"UPLOAD_FAILED: {name}: Notion returned no file upload id")
+            sent = self.client.send_file_upload(upload_id, name, content, content_type,
+                                                max_cooldown_wait_sec=max_cooldown_wait_sec).data
+        except NotionAPIError as exc:
+            raise ToolError(f"UPLOAD_FAILED: {name}: {exc}") from None
+        status = sent.get("status") if isinstance(sent, dict) else None
+        if status != "uploaded":
+            raise ToolError(f"UPLOAD_FAILED: {name}: file upload status is {status!r}, expected 'uploaded'")
+        return upload_id
+
+    def _upload_all(self, page_id: str, rev: str, items: list[_LocalFile]) -> None:
+        """Upload every file, then make sure the page did not change meanwhile."""
+        for item in items:
+            try:
+                item.upload_id = self._upload(item.name, item.read(), item.content_type)
+            except ToolError as exc:
+                raise ToolError(f"{exc} [no block on the page was changed]") from None
+        self._require_current(page_id, rev, "the files were uploaded but no block was changed")
+
+    def _refresh_after_failure(self, page_id: str) -> tuple[Optional[dict], str]:
+        try:
+            snap = self._fetch_remote(page_id, access="write")
+        except EXPECTED_ERRORS as exc:
+            return None, f"unknown (re-read failed: {self._describe(exc)})"
+        return snap, snap["rev"]
+
+    def _finish_file_write(self, page_id: str, rev: str, verb: str, summary: list[str]) -> tuple[dict, str]:
+        """Refresh the page and store the receipt; returns (snapshot, output header)."""
+        try:
+            final = self._fetch_remote(page_id, access="write")
+        except EXPECTED_ERRORS as exc:
+            raise ToolError(f"REREAD_FAILED: all {len(summary)} blocks were {verb.lower()}, but the page could not be "
+                            f"read back ({self._describe(exc)}). Do not repeat the call; get the new rev with "
+                            f"notion_read(page='{page_id}').") from None
+        receipt_id = uuid.uuid4().hex[:12]
+        self.store.add_receipt(receipt_id, page_id, rev, final["rev"], summary, [])
+        self.store.maybe_gc()
+        return final, (f"{verb} page: {page_id} | rev: {rev} -> {final['rev']} | count: {len(summary)} | "
+                       f"receipt: {receipt_id}\n---\n")
+
+    # --- replace
+
+    def _file_replace(self, page_id: str, rev: str, files: list[_LocalFile], preview: bool) -> str:
+        handles = self._require_current(page_id, rev)["handles"]
+        resolved = [self._resolve_target(f.target, handles) for f in files]
+        for (_, block_id), f in zip(resolved, files):
+            if not block_id:
+                raise ToolError(f"TARGET_NOT_FOUND: {f.target!r} is a link in the text, not a file block")
+        repeated = [block_id for block_id, uses in Counter(b for _, b in resolved).items() if uses > 1]
+        if repeated:
+            raise ToolError(f"DUPLICATE_TARGET: several files target the same block: {', '.join(repeated)}")
+        items = []
+        for f, (handle, block_id) in zip(files, resolved):
+            block = self._get_media_block(block_id, handles)
+            f.require_compatible(block["type"])
+            if handle is None:
+                self._require_on_page(page_id, block_id, block)
+            url, hosted = _block_media(block)
+            body = block[block["type"]]
+            items.append(_Replacement(f, block_id, handle or "-", block["type"], url, hosted, body.get("name")))
+        if preview:
+            return (f"PREVIEW_REPLACE page: {page_id} | rev: {rev} | count: {len(items)}\n---\n" + "\n".join(
+                f"{i.block_id}\t{i.block_type}\t{i.handle}\t{i.file.name}\t{i.file.size}\t{i.file.content_type}"
+                for i in items))
+        self._backup(items[:-1])
+        self._upload_all(page_id, rev, files)
+        for n, item in enumerate(items):
+            try:
+                if n or item.handle == "-":
+                    self._require_old_file(item)
+                self._swap_file(item)
+            except (NotionAPIError, ToolError) as exc:
+                raise self._replace_failure(page_id, items, n, exc) from None
+        final, head = self._finish_file_write(page_id, rev, "REPLACED",
+                                              [f"replace {i.block_id} with {i.file.name}" for i in items])
+        new = {_bare_id(info["block_id"]): h for h, info in final["handles"].items()}
+        return head + "\n".join(
+            f"{i.block_id}\t{i.block_type}\t{i.handle} -> {new.get(i.block_id, '-')}\t{i.file.name}\t{i.file.size}"
+            for i in items)
+
+    def _require_on_page(self, page_id: str, block_id: str, block: dict) -> None:
+        """The rev only covers this page, so a raw block ID must belong to it."""
+        parent = block.get("parent") or {}
+        while parent.get("type") == "block_id":
+            parent = self.client.get_block(parent["block_id"]).data.get("parent") or {}
+        if parent.get("type") != "page_id" or _bare_id(parent.get("page_id")) != page_id:
+            raise ToolError(f"TARGET_NOT_FOUND: block {block_id} is not on page {page_id}")
+
+    def _backup(self, items: list[_Replacement]) -> None:
+        """Keep what a rollback needs: the original bytes, or just the URL of an external file."""
+        for item in items:
+            try:
+                if not item.url:
+                    raise ToolError("the block has no file URL")
+                if item.hosted:
+                    item.backup = self.client.download_bytes(item.url, max_bytes=UPLOAD_MAX_BYTES)
+            except (NotionAPIError, ToolError) as exc:
+                raise ToolError(f"BACKUP_FAILED: cannot back up block {item.block_id}, so a failed batch could not be "
+                                f"rolled back; nothing was changed. Replace it in its own call. ({exc})") from None
+
+    def _require_old_file(self, item: _Replacement) -> None:
+        holds = self._holds_old_file(item)
+        if holds is None:
+            raise ToolError(f"CONCURRENCY_CHECK_FAILED: cannot read block {item.block_id} to check for a concurrent "
+                            "modification")
+        if not holds:
+            raise ToolError(f"CONCURRENT_MODIFICATION: someone else changed the file of block {item.block_id} during "
+                            "this batch; their file was kept")
+
+    def _swap_file(self, item: _Replacement) -> None:
+        try:
+            self.client.update_block(item.block_id, item.payload(item.file.upload_id, item.file.name))
+        except NotionAPIError as exc:
+            if not _write_uncertain(exc) or self._holds_old_file(item) is not False:
+                raise
+
+    def _holds_old_file(self, item: _Replacement) -> Optional[bool]:
+        """Whether the block still has its original file; None when it cannot be read."""
+        try:
+            url, _ = _block_media(self.client.get_block(item.block_id).data)
+        except NotionAPIError:
+            return None
+        if not item.hosted:
+            return url == item.url
+        # Signatures rotate on every read; the path names the stored file.
+        return urllib.parse.urlsplit(url or "")[:3] == urllib.parse.urlsplit(item.url)[:3]
+
+    def _replace_failure(self, page_id: str, items: list[_Replacement], failed: int, exc: Exception) -> ToolError:
+        # Notion can still commit a timed-out write later, so a block that shows the old file now proves nothing.
+        unknown = _write_uncertain(exc)
+        restored = 0
+        states = {}
+        for n in reversed(range(failed)):
+            try:
+                self._restore(items[n])
+                restored += 1
+                states[n] = "rolled back to the original file"
+            except (NotionAPIError, ToolError) as err:
+                states[n] = f"ROLLBACK FAILED, probably still holds the new file ({err})"
+        state = ("UNKNOWN, may hold the new file" if unknown
+                 else "not written" if isinstance(exc, ToolError) else "failed, unchanged")
+        states[failed] = f"{state} ({exc})"
+        _, rev = self._refresh_after_failure(page_id)
+        if failed == 0:
+            code = "PATCH_UNCERTAIN" if unknown else "REPLACE_FAILED"
+        else:
+            code = "PARTIAL_REPLACE_ROLLED_BACK" if restored == failed and not unknown else "PARTIAL_REPLACE_FAILED"
+        rows = [f"{item.block_id}\t{item.file.name}\t{states.get(n, 'not attempted, unchanged')}"
+                for n, item in enumerate(items)]
+        outcome = "may or may not have been replaced; re-read it before retrying" if unknown else "was not replaced"
+        return ToolError(f"{code}: block {failed + 1} of {len(items)} {outcome}. | page: {page_id} | "
+                         f"rev: {rev}\n---\n" + "\n".join(rows))
+
+    def _restore(self, item: _Replacement) -> None:
+        if item.backup is None:
+            payload = item.external_payload()
+        else:
+            name = item.old_name
+            upload_id = self._upload(name, item.backup, _content_type(name), ROLLBACK_COOLDOWN_WAIT_SEC)
+            payload = item.payload(upload_id, item.label or name)
+        self.client.update_block(item.block_id, payload, max_cooldown_wait_sec=ROLLBACK_COOLDOWN_WAIT_SEC)
+
+    # --- insert
+
+    def _file_insert(self, page_id: str, rev: str, files: list[_LocalFile], preview: bool) -> str:
+        remote = self._require_current(page_id, rev)
+        for position in dict.fromkeys(f.position for f in files):
+            if position not in ("start", "end"):
+                self._require_insert_anchor(page_id, position)
+        if preview:
+            return (f"PREVIEW_INSERT page: {page_id} | rev: {rev} | count: {len(files)}\n---\n" + "\n".join(
+                f"{f.block_type}\t{f.position}\t{f.name}\t{f.size}\t{f.content_type}" for f in files))
+        self._upload_all(page_id, rev, files)
+        groups: list[list[_LocalFile]] = []
+        for f in files:
+            if groups and groups[-1][0].position == f.position and len(groups[-1]) < APPEND_MAX_CHILDREN:
+                groups[-1].append(f)
+            else:
+                groups.append([f])
+        known_ids = {_bare_id(info["block_id"]) for info in remote["handles"].values() if info.get("block_id")}
+        known_ids |= {_bare_id(f.position) for f in files if f.position not in ("start", "end")}
+        created: list[str] = []
+        last_at: dict[str, str] = {}
+        for group in groups:
+            try:
+                ids = self._append_files(page_id, group, last_at, known_ids)
+            except (NotionAPIError, ToolError) as exc:
+                raise self._insert_failure(page_id, remote, created, len(files), exc) from None
+            created += ids
+            known_ids.update(ids)
+            last_at[group[0].position] = _dashed_id(ids[-1])
+        _, head = self._finish_file_write(page_id, rev, "INSERTED",
+                                          [f"insert {b} {f.name}" for b, f in zip(created, files)])
+        return head + "\n".join(f"{b}\t{f.block_type}\t{f.name}\t{f.size}" for b, f in zip(created, files))
+
+    def _require_insert_anchor(self, page_id: str, block_id: str) -> None:
+        try:
+            block = self.client.get_block(block_id).data
+        except NotionNotFoundError:
+            raise ToolError(f"TARGET_NOT_FOUND: after block {block_id} does not exist or is not shared with the "
+                            "integration") from None
+        if block.get("in_trash"):
+            raise ToolError(f"BLOCK_IN_TRASH: after block {block_id} is in the trash; restore it in Notion first")
+        parent = block.get("parent") or {}
+        if parent.get("type") != "page_id" or _bare_id(parent.get("page_id")) != page_id:
+            raise ToolError(f"INVALID_ARGS: after block {block_id} is not a direct child of page {page_id}; Notion "
+                            "only allows inserting after direct children of the page")
+
+    def _append_files(self, page_id: str, group: list[_LocalFile], last_at: dict[str, str],
+                      known_ids: set[str]) -> list[str]:
+        position = group[0].position
+        # A later group at the same spot goes after the earlier one, keeping the caller's file order.
+        after = last_at.get(position, position)
+        where = ({"type": position} if position == "end" or after == "start"
+                 else {"type": "after_block", "after_block": {"id": after}})
+        children = []
+        for f in group:
+            body: dict[str, Any] = {"type": "file_upload", "file_upload": {"id": f.upload_id}}
+            if f.block_type == "file":
+                body["name"] = f.name
+            children.append({"object": "block", "type": f.block_type, f.block_type: body})
+        data = self.client.append_block_children(page_id, children, position=where).data
+        results = data.get("results") if isinstance(data, dict) else None
+        results = results if isinstance(results, list) else []
+        # Notion returns the newly inserted blocks first, followed by trailing sibling blocks for start/after_block.
+        head = results[:len(group)]
+        if len(head) != len(group) or any(not isinstance(b, dict) for b in head):
+            raise _UnidentifiedBlocksError("UNEXPECTED_RESPONSE: Notion accepted the insert but did not return the "
+                                           "created blocks")
+        if [b.get("type") for b in head] != [f.block_type for f in group]:
+            raise _UnidentifiedBlocksError("UNEXPECTED_RESPONSE: Notion accepted the insert but returned unexpected "
+                                           "block types")
+        try:
+            ids = [normalize_page_id(str(b.get("id") or "")) for b in head]
+        except ValueError:
+            raise _UnidentifiedBlocksError("UNEXPECTED_RESPONSE: Notion accepted the insert but returned invalid block "
+                                           "IDs") from None
+        if len(ids) != len(set(ids)) or (set(ids) & known_ids):
+            # Rollback trashes these IDs, so never accept duplicate or pre-existing block IDs.
+            raise _UnidentifiedBlocksError("UNEXPECTED_RESPONSE: Notion accepted the insert but returned pre-existing "
+                                           "or duplicate block IDs")
+        return ids
+
+    def _insert_failure(self, page_id: str, remote: dict, created: list[str], total: int, exc: Exception) -> ToolError:
+        rows = []
+        trashed = 0
+        for block_id in reversed(created):
+            try:
+                self.client.update_block(block_id, {"in_trash": True},
+                                         max_cooldown_wait_sec=ROLLBACK_COOLDOWN_WAIT_SEC)
+                trashed += 1
+                rows.append(f"{block_id}\tmoved to trash")
+            except NotionAPIError as err:
+                rows.append(f"{block_id}\tROLLBACK FAILED, probably still on the page ({err})")
+        snap, rev = self._refresh_after_failure(page_id)
+        extra = [h for h in snap["handles"] if h not in remote["handles"]] if snap else []
+        # A timed-out insert can still be committed after this re-read, so seeing no new file proves nothing.
+        unknown = isinstance(exc, _UnidentifiedBlocksError) or _write_uncertain(exc)
+        if created:
+            code = "PARTIAL_INSERT_ROLLED_BACK" if trashed == len(created) and not unknown else "PARTIAL_INSERT_FAILED"
+        else:
+            code = "PATCH_UNCERTAIN" if unknown else "INSERT_FAILED"
+        out = [f"{code}: {len(created)} of {total} files were inserted before a failure: {exc} | page: {page_id} | "
+               f"rev: {rev}\n---"]
+        out += rows
+        if unknown:
+            out.append("The failed insert may have been applied; check the page before retrying.")
+        if extra:
+            out.append("Files on the page now that were not in the base rev:\n" + "\n".join(extra))
+        return ToolError("\n".join(out))

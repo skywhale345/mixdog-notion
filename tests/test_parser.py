@@ -83,6 +83,18 @@ class ParseTests(unittest.TestCase):
             "code", "table", "table", "list", "heading", "paragraph", "heading", "transcript",
         ])
 
+    def test_embed_is_media_atomic(self):
+        handle = "\u27e8file:0123abcd:map.html\u27e9"
+        md = (f'Before\n<embed source="{handle}" />\nAfter\n\n<embed source="{handle}">\nCaption\n\nmore\n</embed>\n\n'
+              '<embed source="https://example.com/x">cap</embed>\n\nEnd')
+        doc = parse_markdown(md)
+        self.assertEqual([(b.kind, b.tag) for b in doc.blocks], [
+            ("paragraph", None), ("media_atomic", "embed"), ("paragraph", None), ("media_atomic", "embed"),
+            ("media_atomic", "embed"), ("paragraph", None)])
+        self.assertEqual(doc.blocks[1].text, f'<embed source="{handle}" />')
+        segs, suffix = doc.segments()
+        self.assertEqual("".join(g + c for g, c in segs) + suffix, md)
+
     def test_lossless_offsets(self):
         segs, suffix = self.doc.segments()
         self.assertEqual("".join(g + c for g, c in segs) + suffix, DOC)

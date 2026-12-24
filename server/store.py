@@ -20,6 +20,7 @@ SNAPSHOT_KEEP_PER_PAGE = 5
 SNAPSHOT_KEEP_SEC = 7 * 86400
 CHECKOUT_KEEP_SEC = 7 * 86400
 RECEIPT_KEEP_SEC = 30 * 86400
+DOWNLOAD_KEEP_SEC = 7 * 86400
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -106,6 +107,7 @@ class StateStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "state.db"
         self.checkouts_dir = self.data_dir / "checkouts"
+        self.downloads_dir = self.data_dir / "downloads"
         self.locks_dir = self.data_dir / "locks"
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
@@ -362,3 +364,21 @@ class StateStore:
                 continue
             with self._tx() as conn:
                 conn.execute("DELETE FROM checkouts WHERE checkout_id = ?", (row["checkout_id"],))
+        self._gc_downloads(now - DOWNLOAD_KEEP_SEC, deadline)
+
+    def _gc_downloads(self, cutoff: float, deadline: float) -> None:
+        for folder, _, names in os.walk(self.downloads_dir, topdown=False):
+            for name in names:
+                if time.monotonic() > deadline:
+                    return
+                path = os.path.join(folder, name)
+                try:
+                    if os.stat(path).st_mtime < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    continue
+            if Path(folder) != self.downloads_dir:
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass  # still holds files

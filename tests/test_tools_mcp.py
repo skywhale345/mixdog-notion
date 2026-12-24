@@ -819,8 +819,8 @@ class CreateTests(ToolsTestCase):
 class MCPServerTests(unittest.TestCase):
     def test_schema_budget(self):
         size = len(json.dumps(TOOLS, separators=(",", ":")).encode("utf-8"))
-        self.assertLessEqual(size, 2500)
-        self.assertEqual([t["name"] for t in TOOLS], ["notion_read", "notion_edit", "notion_create"])
+        self.assertLessEqual(size, 3500)
+        self.assertEqual([t["name"] for t in TOOLS], ["notion_read", "notion_edit", "notion_create", "notion_file"])
         self.assertEqual(INSTRUCTIONS.count("\n"), 0)
         self.assertLessEqual(len(INSTRUCTIONS), 96)
 

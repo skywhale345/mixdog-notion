@@ -15,7 +15,7 @@ from .handles import HANDLE_RE
 
 MAX_OUTPUT_UTF16 = 45_000
 
-MEDIA_TAGS = frozenset({"image", "file", "pdf", "audio", "video"})
+MEDIA_TAGS = frozenset({"embed", "image", "file", "pdf", "audio", "video"})
 CONTAINER_TAGS = frozenset({
     "toggle", "callout", "quote", "columns", "column", "tabs", "tab", "meeting-notes",
     "synced-block", "synced-block-reference", "details", "ul", "ol", "li", "mail",

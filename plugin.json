@@ -1,6 +1,6 @@
 {
   "name": "mixdog-notion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Token-efficient, concurrency-safe Notion Markdown MCP server, fetch-unwrapping hook, and DPAPI token manager for AI agents.",
   "mcpServers": {
     "doc": {

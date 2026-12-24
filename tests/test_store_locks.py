@@ -6,6 +6,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
@@ -147,6 +148,26 @@ class StoreTests(unittest.TestCase):
         self.assertIsNotNone(self.store.get_receipt("rc_new"))
         self.assertFalse(self.store.maybe_gc(now=now + 60))
         self.assertTrue(self.store.maybe_gc(now=now + 3601))
+
+    def test_gc_downloads(self):
+        now = time.time()
+        old_dir = self.store.downloads_dir / PAGE_A / "oldrev"
+        mixed_dir = self.store.downloads_dir / PAGE_B / "rev"
+        for folder in (old_dir, mixed_dir):
+            folder.mkdir(parents=True)
+            (folder / "old.html").write_text("x", encoding="utf-8")
+            os.utime(folder / "old.html", (now - 8 * DAY, now - 8 * DAY))
+        (mixed_dir / "new.html").write_text("x", encoding="utf-8")
+        with mock.patch("server.store.GC_TIME_BUDGET_SEC", -1):
+            self.store.maybe_gc(now=now, force=True)
+        self.assertTrue((old_dir / "old.html").exists())
+        with mock.patch("server.store.GC_TIME_BUDGET_SEC", 30):
+            self.store.maybe_gc(now=now, force=True)
+        self.assertFalse((self.store.downloads_dir / PAGE_A).exists())
+        self.assertEqual([p.name for p in mixed_dir.iterdir()], ["new.html"])
+        with mock.patch("server.store.GC_TIME_BUDGET_SEC", 30):
+            self.store.maybe_gc(now=now + 8 * DAY, force=True)
+        self.assertEqual(list(self.store.downloads_dir.iterdir()), [])
 
     def test_blocked_until_is_monotonic_max(self):
         self.assertEqual(self.store.get_blocked_until(), 0.0)

@@ -1,6 +1,7 @@
 # mixdog-notion v1 확정 명세서
 
 - **문서 상태**: 확정 (Mixdog v1.5.7 하네스 분석 + Advisor 2라운드 합의 + Notion API `2026-12-01` T1~T5 실측 완료)
+- **현재 버전**: v0.2.0 — v1 도구 3개(스키마 `<= 2.5 KB`)에 첨부 파일 도구 `notion_file`(7.5절)을 추가해 4개(`<= 3,500 bytes`)로 확장
 - **플러그인 ID**: `mixdog-notion` (폴더: `project/mixdog-notion/`)
 - **대상 플랫폼**: Windows 우선 (DPAPI 암호화 기본; macOS는 추후 선택, Linux 지원 계획 없음)
 - **런타임**: Python 3.11+ 표준 라이브러리 전용 (외부 `pip` 의존성 0)
@@ -12,7 +13,7 @@
 **대원칙**: AI 에이전트가 Notion에서 작업할 때 쓰는 **효율적이고 편리한 도구**를 만든다.
 
 1. **깨끗한 컨텍스트**: 1줄짜리 거대 JSON·래퍼 노이즈·대형 스키마(순정 `mcp__notion` 65개 도구, 단일 쓰기 스키마 ~10 KB)로 컨텍스트가 오염되지 않게 한다.
-2. **입출력 토큰 및 턴 수 절감**: 대형 페이지의 아웃라인/섹션 부분 읽기, 서버 측 `old_str` 컴파일 기반의 간결한 부분 쓰기, 3개 경량 도구(`총 스키마 <= 2.5 KB`)로 턴과 토큰을 줄인다.
+2. **입출력 토큰 및 턴 수 절감**: 대형 페이지의 아웃라인/섹션 부분 읽기, 서버 측 `old_str` 컴파일 기반의 간결한 부분 쓰기, 파일 내용을 채팅에 싣지 않는 첨부 처리, 4개 경량 도구(`총 스키마 <= 3,500 bytes`)로 턴과 토큰을 줄인다.
 3. **실시간 동시 편집 안전성**: 사람·다른 에이전트가 같은 페이지를 동시에 편집해도 조용한 덮어쓰기 없이 안전하게 자동 머지하거나 충돌 지점만 정확히 보고한다.
 4. **Mixdog 플러그인 통합**: MCP 서버 + `PostToolUse` 훅 + 토큰 관리 CLI를 단일 Mixdog 플러그인으로 패키징한다.
 5. **안전하고 마찰 없는 토큰 관리**: 채팅·LLM 컨텍스트에 비밀키를 노출하지 않으면서, 환경변수 수동 등록이나 Mixdog 재시작 없이 토큰을 등록·검증·교체할 수 있게 한다.
@@ -20,7 +21,8 @@
 ### 범위 경계
 
 - **포함 (v1)**: 페이지 본문 읽기/부분 편집/생성 MCP 3도구, `notion-fetch$` `PostToolUse` 훅, 크로스 프로세스 SQLite 스냅샷/락, 3-way 머지 + PATCH 컴파일러 + 로컬 NFM v2 린터, Windows DPAPI 토큰 관리 CLI(`scripts/auth.py`).
-- **제외 (v1.1 벤치마크 후 검토)**: `PreToolUse` 가드, `receipt` 기반 `undo`, 라우팅용 `SKILL.md`, 외부 프로젝트 린터 연동, 멀티 워크스페이스 토큰 프로필, Linux/macOS 전용 키체인.
+- **포함 (v0.2.0)**: 첨부 파일·HTML 임베드 다운로드/교체/삽입 도구 `notion_file`, 특수 작업용 `skills/mixdog-notion/SKILL.md`.
+- **제외 (v1.1 벤치마크 후 검토)**: `PreToolUse` 가드, `receipt` 기반 `undo`, 외부 프로젝트 린터 연동, 멀티 워크스페이스 토큰 프로필, Linux/macOS 전용 키체인, 20 MiB 초과 multi-part 업로드, 임베드 블록 삭제.
 
 ---
 
@@ -32,7 +34,7 @@
 |---|---|---|
 | 프로세스 격리 | `plugin_servers.rs`가 플러그인 stdio 서버에 `_mixdogRootsFollowScope: true` 부여 → `hub.rs` `shares_process() == false` (세션·에이전트마다 별도 프로세스 기동) | 상태(`state.db`), 페이지 락(`locks/`), 429 쿨다운(`blocked_until`)을 모두 `MIXDOG_PLUGIN_DATA` 디스크에 공유 |
 | 공유 데이터 경로 | `name`이 소문자 ASCII `[a-z0-9-]`이면 MCP 서버와 훅 모두 `~/.mixdog/data/plugins/data/<name>`로 동일 해석 | 플러그인 `name`을 `mixdog-notion`으로 고정 |
-| Deferred MCP | 미로드 시 `<available-deferred-tools>`에 1줄만 노출, `load_tool` 시 스키마 로드 | 3도구 총 스키마 `<= 2.5 KB`, 서버 `instructions` 1줄 간결화 |
+| Deferred MCP | 미로드 시 `<available-deferred-tools>`에 1줄만 노출, `load_tool` 시 스키마 로드 | 총 스키마 예산 v1 3도구 `<= 2.5 KB` → v0.2.0 4도구 `<= 3,500 bytes`, 서버 `instructions` 1줄 간결화 |
 | 출력 캡 / 오프로드 | `result.rs` 멀티라인 50 KB / 2,000줄 캡, `offload.rs` 50,000 UTF-16 chars 초과 시 디스크 스필(512자 미리보기) | 모든 도구 응답 하드 실링 **45,000 UTF-16 chars** |
 | 훅 실행 순서·정책 | `PostToolUse`(`updatedToolOutput`, 최대 10 MiB stdout, fail-open)는 `offload.rs` 이전에 실행. `PreToolUse`는 fail-closed | v1은 `PostToolUse`만 사용, `PreToolUse` 및 `Stop`/`SubagentStop` 훅 제외 |
 | 도구 이름 길이 제한 | `mcp__<server>__<tool>` 최대 64자, 서버명 최대 32자 | 서버 키 `doc` → `plugin_mixdog-notion_doc` (24자), 최대 도구명 `mcp__plugin_mixdog-notion_doc__notion_create` (44자) |
@@ -65,7 +67,9 @@
 | 페이지 본문 읽기·부분 조회·검색·diff·제목 블록 ID 조회 | **`mixdog-notion` MCP (`notion_read`)** | REST `GET /v1/pages/{id}/markdown` + `GET /v1/blocks/{id}/children` + 스냅샷 캐시 |
 | 페이지 본문 부분 편집·동시성 머지 | **`mixdog-notion` MCP (`notion_edit`)** | OS 락 + 신선 GET + 3-way 머지 + `PATCH /markdown` |
 | 일반 페이지 생성 (본문 포함) | **`mixdog-notion` MCP (`notion_create`)** | 로컬 린트 + `POST /v1/pages` |
-| 검색, DB 쿼리/행 생성, 댓글, 파일 업로드, 이동/삭제, 버전 이력 | **순정 `mcp__notion`** | OAuth 커넥터 유지 (기존 65개 도구 영역) |
+| 첨부 파일·HTML 임베드 다운로드(파일당 100 MiB 이하)·교체·삽입(업로드 파일당 20 MiB 이하) | **`mixdog-notion` MCP (`notion_file`)** | 쓰기는 OS 락 + 신선 GET + `rev` 대조 + File Upload API + 블록 PATCH |
+| 검색, DB 쿼리/행 생성, 댓글, 이동/삭제, 버전 이력 | **순정 `mcp__notion`** | OAuth 커넥터 유지 (기존 65개 도구 영역) |
+| 임베드 블록 삭제, 블록 ID를 보존하는 `<toggle>` 접기, 20 MiB 초과 파일 업로드, REST 미공유(`403`/`404`) 페이지 폴백 | **순정 `mcp__notion`** | 절차는 `skills/mixdog-notion/SKILL.md` |
 | 순정 `notion-fetch` 페이지 출력 정리 | **`mixdog-notion` `PostToolUse` 훅** | `<content>` 언래핑 + `source="native"` 스냅샷 저장 + 대형 아웃라인 |
 | 토큰 등록·상태 진단·삭제 | **`scripts/auth.py` CLI** | MCP 도구 수 증가 없음, 사이드 `terminal` 숨김 입력 지원 |
 
@@ -77,6 +81,8 @@ project/mixdog-notion/
 ├── plugin.json                 # Mixdog 매니페스트 + inline mcpServers 선언
 ├── hooks/
 │   └── hooks.json              # PostToolUse (notion-fetch$) 선언
+├── skills/mixdog-notion/
+│   └── SKILL.md                # 파일·임베드 작업, 토글 접기, 순정 폴백, 토큰 관리 절차
 ├── scripts/
 │   ├── auth.py                 # 토큰 관리 CLI (set / status / clear)
 │   └── hook_post_fetch.py      # PostToolUse 핸들러
@@ -92,7 +98,7 @@ project/mixdog-notion/
 │   ├── lint.py                 # 로컬 NFM v2 + 파일 핸들 + 삭제 안전 린터
 │   ├── merge.py                # 블록 단위 3-way 머지 엔진
 │   ├── compiler.py             # R -> M 최소 고유 content_updates / insert_content 컴파일러
-│   └── tools.py                # notion_read / notion_edit / notion_create 오케스트레이션
+│   └── tools.py                # notion_read / notion_edit / notion_create / notion_file 오케스트레이션
 └── tests/
     ├── test_handles.py
     ├── test_parser.py
@@ -156,8 +162,10 @@ ${MIXDOG_PLUGIN_DATA}/
 ├── state.db                    # SQLite WAL 공유 상태 DB
 ├── locks/
 │   └── <page_id_32hex>.lock    # 페이지별 OS 배타 락 파일
-└── checkouts/
-    └── <checkout_id>.md        # notion_read(file=true) 체크아웃 파일
+├── checkouts/
+│   └── <checkout_id>.md        # notion_read(file=true) 체크아웃 파일
+└── downloads/
+    └── <page_id>/<rev>/        # notion_file(action="download") 기본 저장 위치
 ```
 
 ### 5.1 SQLite 스키마 (`state.db`)
@@ -186,14 +194,15 @@ ${MIXDOG_PLUGIN_DATA}/
   - 페이지당 최신 **5개** 스냅샷과 **7일 이내** 스냅샷은 유지.
   - `pushed_at IS NULL`인 미푸시 `checkouts` 파일과 그 `base_rev` 스냅샷은 **절대 삭제하지 않음**.
   - 7일 경과 + 푸시 완료된 `checkouts` 파일과 30일 경과 `receipts` 정리.
+  - 7일 경과한 `downloads/` 하위 파일 정리(v0.2.0). 사용자가 `dest`로 지정한 폴더는 GC 대상이 아님.
 
 ### 5.3 크로스 프로세스 페이지 락 & 429 제어
 
 - **페이지 락 (`locks/<page_id>.lock`)**:
-  - `notion_edit`의 전체 쓰기 트랜잭션(신선 `R` GET → 머지 → PATCH → 스냅샷 저장)을 보호.
+  - `notion_edit`의 전체 쓰기 트랜잭션(신선 `R` GET → 머지 → PATCH → 스냅샷 저장)과 `notion_file`의 `replace`/`insert` 트랜잭션(신선 GET → `rev` 대조 → 업로드 → `rev` 재대조 → 블록 쓰기 → 스냅샷 저장)을 보호.
   - Windows `msvcrt.locking(fd, LK_NBLCK, 1)`(또는 Win32 `LockFileEx`) 폴링(50~200ms 지터), **30초 타임아웃** 초과 시 `LOCK_TIMEOUT` 반환.
 - **429 / 5xx 제어 (`server/client.py`)**:
-  - 매 요청 전 `meta.blocked_until` 확인; 아직 미래이고 남은 시간이 `<= 15s`이면 대기 후 진행, `> 15s`이면 즉시 `RATE_LIMITED(retry_after=...)` 반환.
+  - 매 요청 전 `meta.blocked_until` 확인; 아직 미래이고 남은 시간이 `<= 15s`이면 대기 후 진행, `> 15s`이면 즉시 `RATE_LIMITED(retry_after=...)` 반환. 단, `notion_file` 롤백은 Notion의 60초 쿨다운을 넘길 수 있게 최대 65초까지 대기한다.
   - `429` 응답 시 `Retry-After` 헤더(기본 2s, 지수 백오프)로 `meta.blocked_until`을 갱신(`max(existing, now + wait)`).
   - `GET` / `POST` 미전송 오류는 최대 2회 재시도. **`PATCH` 전송 후 소켓 타임아웃/연결 끊김 시에는 맹목적 재전송 금지** — 신선 GET으로 반영 여부를 확인해 중복 적용을 방지한다.
 
@@ -235,7 +244,7 @@ ${MIXDOG_PLUGIN_DATA}/
   - `heading`: `#`, `##`, `###` (섹션 경계 생성, ID `s1`, `s1.1`, `s2` 부여)
   - `toggle`: `<toggle ...>...</toggle>` (속성 `heading="h2"`, `color="..."` 등 임의 속성 허용, 중첩 깊이 추적)
   - `callout`: `<callout ...>...</callout>`
-  - `media_atomic`: `<image ...>...</image>`, `<file ...>...</file>`, `<pdf ...>...</pdf>`, `<audio ...>...</audio>`, `<video ...>...</video>` — **반드시 시작~종료 태그 전체를 단일 원자 블록으로 묶음** (T2c `400` 방지)
+  - `media_atomic`: `<image ...>...</image>`, `<file ...>...</file>`, `<pdf ...>...</pdf>`, `<audio ...>...</audio>`, `<video ...>...</video>`, `<embed ...>...</embed>`(v0.2.0에서 `MEDIA_TAGS`에 추가) — **반드시 시작~종료 태그 전체를 단일 원자 블록으로 묶음** (T2c `400` 방지)
   - `transcript`: `<meeting-notes-section-transcript>...</meeting-notes-section-transcript>` (읽기 전용 마킹)
   - `code`: ` ```...``` ` 펜스 블록
   - `table`: `<table>...</table>` 또는 연속 GFM 파이프 테이블
@@ -246,7 +255,7 @@ ${MIXDOG_PLUGIN_DATA}/
 
 ---
 
-## 7. MCP 도구 상세 명세 (3도구, 총 스키마 `<= 2.5 KB`)
+## 7. MCP 도구 상세 명세 (4도구, 총 스키마 `<= 3,500 bytes`)
 
 ### 7.1 공통 규약
 
@@ -364,8 +373,8 @@ ${MIXDOG_PLUGIN_DATA}/
 3. **로컬 적용 (`base → L`) & 선행 린트 (`server/lint.py`)**:
    - `ops` 적용(또는 `file` 본문 사용)으로 `L` 생성.
    - **린트 & 안전 가드**:
-     - 미닫힌 태그(`<toggle>`, `<callout>`, `<image>`, `<file>`, 코드펜스) 차단.
-     - 파일 핸들 규칙: 동일 파일 핸들 **중복 배치 차단**; 핸들 문자열 손상 차단; `<image>...</image>` 부분 분할 차단.
+     - 미닫힌 태그(`<toggle>`, `<callout>`, `<image>`, `<file>`, `<embed>` 등 `MEDIA_TAGS`, 코드펜스) 차단.
+     - 파일 핸들 규칙: 동일 파일 핸들 **중복 배치 차단**; 핸들 문자열 손상 차단; `<image>...</image>` 등 미디어 블록 부분 분할 차단.
      - 삭제 가드: `allow_delete=false`일 때 `<page>`/`<database>` 자식 링크 삭제 또는 전체 길이 30% 초과 삭제 시 차단(`DELETE_GUARD`).
      - 알 수 없는 핸들(`base`에도 없고 유효 URL도 아닌 `⟨file:...⟩`) 차단.
 4. **신선 원격 `R` 조회**:
@@ -419,6 +428,103 @@ ${MIXDOG_PLUGIN_DATA}/
 - `parent`가 데이터베이스/데이터소스인 경우(또는 API가 DB parent 오류 반환 시) `DB_PARENT_USE_NATIVE`와 함께 `mcp__notion__notion-create-pages` 사용 안내 반환.
 - 성공 시 `POST /v1/pages` 응답 또는 직후 `GET /markdown`으로 초기 스냅샷을 `state.db`에 저장하고 `page_id`, `url`, `rev` 반환.
 
+### 7.5 `notion_file` (v0.2.0)
+
+페이지에 첨부된 파일과 HTML 임베드 블록을 내려받고, 제자리에서 교체하고, 새로 삽입한다. 파일 바이트는 로컬 디스크와 Notion 사이에서만 오가며 도구 응답에는 싣지 않는다.
+
+```json
+{
+  "name": "notion_file",
+  "inputSchema": {
+    "type": "object",
+    "required": ["page", "action"],
+    "properties": {
+      "page": { "type": "string" },
+      "action": { "type": "string", "enum": ["download", "replace", "insert"] },
+      "targets": { "type": "array", "items": { "type": "string" } },
+      "dest": { "type": "string" },
+      "rev": { "type": "string" },
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": { "type": "string" },
+            "target": { "type": "string" },
+            "type": { "type": "string" },
+            "after": { "type": "string" },
+            "name": { "type": "string" }
+          }
+        }
+      },
+      "preview": { "type": "boolean" }
+    }
+  }
+}
+```
+
+위 JSON은 인자 구조만 보인다. 설명문을 포함한 실제 스키마는 `server/`의 `tools/list` 응답이 기준이다. `page`는 7.1의 식별자 규칙(ID, URL, `title:<텍스트>`)을 따른다.
+
+| `action` | 필수 | 선택 |
+|---|---|---|
+| `download` | `page` | `targets`, `dest` |
+| `replace` | `page`, `rev`, `files[{target, path}]` | `files[].name`, `preview` |
+| `insert` | `page`, `rev`, `files[{path}]` | `files[].type`, `files[].after`, `files[].name`, `preview` |
+
+#### `download`
+
+- `targets`는 핸들(`⟨file:...⟩`), 8-hex 키, 블록 ID, 파일명을 받는다. 생략하면 페이지의 모든 첨부를 받는다.
+- 캐시된 URL은 만료됐을 수 있으므로 쓰지 않고, 항상 새 pre-signed URL을 조회한다.
+- 응답 본문을 디스크로 바로 스트리밍하며, S3 요청에는 Notion 인증 헤더를 보내지 않는다.
+- 저장 위치는 `dest`, 생략 시 `${MIXDOG_PLUGIN_DATA}/downloads/<page_id>/<rev>/`(7일 경과 후 지연 GC, 5.2절). 파일당 `<= 100 MiB`.
+- **로컬 파일 보호**: 저장할 경로에 이미 파일이 있을 때 바이트가 같으면 성공으로 처리하고(멱등), 다르면 덮어쓰지 않고 `FILE_EXISTS`로 거절한다.
+- **파일 내용은 출력하지 않는다.** `rev`와 TSV `<handle>\t<block_id_32hex>\t<bytes>\t<abs_path>`만 반환한다. 목록이 45,000 UTF-16 chars를 넘으면 자르고 `[truncated: ...]` 표시를 붙인다.
+- 페이지 Markdown이 잘린 상태(`truncated: true`)에서 전체를 받으면, 누락된 블록은 블록 ID를 `targets`로 직접 지정하라는 안내를 붙인다.
+- 일부만 받고 실패하면 오류에 이미 저장한 경로를 나열한다.
+
+#### `replace` / `insert` 공통 쓰기 절차
+
+1. `PageLock`을 잡고 신선한 `GET /markdown`으로 현재 `rev`를 구한다.
+2. 요청한 `rev`와 다르면 업로드·쓰기 전에 중단하고 `STALE_REV`와 diff, 현재 `rev`를 반환한다. `notion_edit`과 달리 자동 머지하지 않는다.
+3. 미디어 형식과 블록 유형의 호환성을 검사하고, `insert`는 `after` 위치도 검사한다. `preview: true`이면 이 검사까지 마친 뒤 업로드·쓰기 없이 예정된 변경만 반환한다.
+4. **모든 파일을 먼저 업로드**한다. 업로드가 하나라도 실패하면 페이지 블록은 바뀌지 않는다.
+5. 업로드가 모두 끝나면 첫 블록 쓰기 직전에 **`rev`를 다시 대조**한다. 업로드 중에 페이지가 바뀌었으면 블록을 쓰지 않고 `STALE_REV`로 중단한다.
+6. 블록을 쓴다(아래 동작별 규칙).
+7. 스냅샷을 갱신하고 새 `rev`와 영수증을 반환한다.
+
+공통 규칙:
+
+- **업로드 MIME**: 내장 확장자 표로 정하고, 표에 없는 확장자는 `application/octet-stream`으로 보낸다. Windows 레지스트리를 참조하는 `mimetypes`는 쓰지 않는다.
+- **롤백과 429**: 롤백 요청은 Notion의 60초 쿨다운이 끝날 때까지 최대 65초 대기한다(일반 요청은 15초, 5.3절).
+- **불확실한 쓰기**: Notion은 느린 요청을 최대 60초 뒤에 반영할 수 있다. 쓰기가 시간 초과나 `5xx`로 끝나면(`WriteUncertainError`) 페이지를 다시 읽어 반영이 확인된 경우에만 적용된 것으로 본다. 새 파일이 아직 보이지 않아도 "변경 없음"으로 보고하지 않고 `PATCH_UNCERTAIN` 또는 `PARTIAL_REPLACE_FAILED`/`PARTIAL_INSERT_FAILED`를 반환한다.
+
+#### `replace`
+
+- 대상 블록을 제자리에서 갱신해 **블록 ID·유형·기존 캡션을 유지**한다. 지원 유형: `embed`(`.html`/`.htm` 대화형 HTML 블록 포함), `file`, `image`, `pdf`, `audio`, `video`.
+- 여러 블록을 한 호출로 교체할 수 있다(예: 서로 연결된 맵·모듈 HTML 블록). PATCH 전에 원본 파일을 백업하고, 중간 블록이 실패하면 이미 바꾼 블록을 원본으로 되돌린다.
+  - `PARTIAL_REPLACE_ROLLED_BACK`: 롤백 성공. 페이지에는 원래 파일이 남는다.
+  - `PARTIAL_REPLACE_FAILED`: 롤백을 완료하지 못했거나 실패한 쓰기의 반영 여부가 불확실함. 일부 블록이 바뀐 채 남아 있을 수 있어 페이지 확인이 필요하다.
+
+#### `insert`
+
+- `type` 생략 시 확장자로 정한다: `.html`/`.htm` → `embed`, 이미지(`.avif`·`.ico`·`.apng` 등 포함) → `image`, `.pdf` → `pdf`, 오디오(`.opus`·`.oga`·`.weba`·`.mid`·`.wma`·`.flac` 등 포함) → `audio`, 비디오(`.m4v`·`.wmv`·`.mkv` 등 포함) → `video`, 그 외 → `file`.
+- `after`: `"end"`(기본), `"start"`, 또는 **페이지의 직속 자식 블록 ID**. `PATCH /v1/blocks/{page_id}/children`이 중첩 블록 ID를 거부하므로, 토글 안의 제목 같은 블록은 업로드 전에(`preview` 포함) 거절한다.
+- 여러 번의 API 호출로 나뉜 삽입이 중간에 실패하면 이미 만든 블록을 휴지통으로 보내 되돌린다(`PARTIAL_INSERT_ROLLED_BACK`). 되돌리지 못했거나 실패한 쓰기의 반영 여부가 불확실하면 `PARTIAL_INSERT_FAILED`를 반환한다.
+
+#### Notion REST `2026-12-01` 계약
+
+| 단계 | 요청 | 핵심 |
+|---|---|---|
+| 업로드 생성 | `POST /v1/file_uploads` | single-part, 파일당 `<= 20 MiB` |
+| 업로드 전송 | `POST /v1/file_uploads/{id}/send` | `multipart/form-data`, 완료 시 `status: "uploaded"` |
+| 교체 | `PATCH /v1/blocks/{block_id}` | `{"<type>": {"file_upload": {"id": "<id>"}}}` (`file`은 `name` 포함; 내부 `type` 키 금지, `caption` 생략 시 기존 값 유지) |
+| 삽입 | `PATCH /v1/blocks/{page_id}/children` | `position`: `{"type": "start"}`, `{"type": "end"}`, `{"type": "after_block", "after_block": {"id": "<block_id>"}}` (`start`/`after_block` 응답에는 삽입 블록 뒤에 기존 후속 형제 블록이 이어서 반환되므로 앞 `N`건만 사용) |
+
+- `.html`/`.htm` 업로드를 `embed.file_upload`로 붙이면 HTML 블록이 된다. 읽을 때는 항상 임시 서명된 `embed.url`로 돌아온다.
+- 무료 워크스페이스는 Notion 자체 업로드 제한이 파일당 5 MiB다.
+- 근거: Notion 공식 문서 [Block](https://developers.notion.com/reference/block), [Append block children](https://developers.notion.com/reference/patch-block-children), [Working with files and media](https://developers.notion.com/guides/data-apis/working-with-files-and-media) 및 2026-12-25 샌드박스 실측(`embed`·`file`·`image` 삽입/교체, `caption` 유지, `start`/`end`/`after_block` 응답 형태 확인).
+
 ---
 
 ## 8. `PostToolUse` 훅 명세 (`hooks/hooks.json` + `scripts/hook_post_fetch.py`)
@@ -464,7 +570,7 @@ ${MIXDOG_PLUGIN_DATA}/
 ```json
 {
   "name": "mixdog-notion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Token-efficient, concurrency-safe Notion Markdown MCP server, fetch-unwrapping hook, and DPAPI token manager for AI agents.",
   "mcpServers": {
     "doc": {
@@ -483,7 +589,7 @@ ${MIXDOG_PLUGIN_DATA}/
 ```
 
 - 서버 `instructions` (Deferred 목록 1줄 표시용, Mixdog ~96자 잘림 방지):
-  `"Use first for Notion page read/edit/create (outline, 3-way merge); search/DB -> mcp__notion."`
+  `"Use first for Notion pages & files (read/edit/create/attach); search/DB -> mcp__notion."`
 - 등록 절차:
   1. Mixdog `setup` `add_plugin`으로 `project/mixdog-notion` 등록 (`enable_plugin_mcp` 활성화).
   2. 새 토큰/PAT 등록 시 터미널에서 `python scripts/auth.py set` 실행 (또는 기존 DPAPI 파일 경로를 `NOTION_TOKEN_FILE`로 지정).
@@ -494,7 +600,7 @@ ${MIXDOG_PLUGIN_DATA}/
 
 ### 10.1 자동화 검증 (Automated Checks)
 
-1. **스키마 예산**: `tools/list` 응답의 3개 도구 JSON 직렬화 합계 `<= 2,500 bytes`.
+1. **스키마 예산**: `tools/list` 응답의 4개 도구 JSON 직렬화 합계 `<= 3,500 bytes`.
 2. **핸들 & 결정성 (T2·T3·T5 회귀 방지)**:
    - REST S3 pre-signed URL(`#notion_record` 포함)과 Native `notion-file-block://` URL이 동일한 `⟨file:8hex:name⟩`과 동일한 `rev`를 생성.
    - `#notion_record`가 없는 pre-signed URL fallback 정상 동작.
@@ -519,6 +625,13 @@ ${MIXDOG_PLUGIN_DATA}/
    - 실제 `notion-fetch` 2줄 JSON(소형/대형/DB/오류) 입력에 대해 언래핑·`source="native"` DB 저장·아웃라인 변환·fail-open 통과.
 8. **실 Notion 샌드박스 E2E (옵션)**:
    - 샌드박스 부모 페이지 아래 임시 페이지 1개 생성 → `notion_read` → `notion_edit`(일반·동시수정 자동머지·충돌·체크아웃 파일 푸시) → `in_trash: true` 정리.
+9. **`notion_file` (v0.2.0)**:
+   - `download`: 매번 새 pre-signed URL 조회, S3 요청에 Notion 인증 헤더 없음, 응답에 파일 내용 없음, TSV 4열 형식 준수. 기존 로컬 파일이 같으면 성공, 다르면 원본을 보존한 채 `FILE_EXISTS`. `truncated` 페이지 안내, 부분 실패 시 저장된 경로 나열, 45,000자 초과 목록의 `[truncated: ...]` 표시.
+   - `replace`/`insert`: 호출 시점의 `rev` 불일치는 업로드·쓰기 요청 0건, 업로드 중 변경은 블록 쓰기 요청 0건으로 `STALE_REV` 반환. `preview: true` 시 업로드·쓰기 요청 0건이며 미디어/블록 유형 비호환을 거절. 표에 없는 확장자는 레지스트리와 무관하게 `application/octet-stream`.
+   - `replace`/`insert` 실패 처리: 롤백은 429 쿨다운을 최대 65초 대기. 시간 초과·`5xx` 쓰기는 반영이 확인되지 않으면 `PATCH_UNCERTAIN`/`PARTIAL_*_FAILED`로 보고하고 "변경 없음"으로 보고하지 않음.
+   - `replace`: 블록 ID·유형·캡션 유지, 다중 블록 중간 실패 시 롤백 및 `PARTIAL_REPLACE_ROLLED_BACK`/`PARTIAL_REPLACE_FAILED` 구분.
+   - `insert`: 확장자별 유형 추론, `start`/`end`/직속 자식 블록 ID 위치 지정, 중첩 블록 ID는 업로드 전에 거절, 부분 실패 시 생성 블록 정리.
+   - `<embed>`를 원자 미디어 블록으로 파싱하고, 7일 경과한 `downloads/` 파일을 정리.
 
 ### 10.2 사용자 확인 검증 (User-Verified Checks)
 

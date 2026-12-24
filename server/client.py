@@ -6,27 +6,36 @@ Writes (PATCH/POST) are never resent once they may have reached the server.
 
 from __future__ import annotations
 
+import filecmp
 import http.client
+import io
 import json
+import os
 import socket
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Mapping, Optional
+from pathlib import Path
+from typing import Any, BinaryIO, Callable, Mapping, Optional
 
 from .auth import StaticTokenProvider, TokenError, format_auth_error, redact_secrets
 from .store import normalize_page_id
 
 NOTION_VERSION = "2026-12-01"
 DEFAULT_BASE_URL = "https://api.notion.com"
-USER_AGENT = "mixdog-notion/0.1.0"
+USER_AGENT = "mixdog-notion/0.2.0"
 MAX_COOLDOWN_WAIT_SEC = 15.0
 DEFAULT_RETRY_AFTER_SEC = 2.0
 MAX_RETRIES = 2
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+UPLOAD_BASE_TIMEOUT_SEC = 30.0
+UPLOAD_MIN_BYTES_PER_SEC = 256 * 1024
 
 
 class NotionAPIError(Exception):
@@ -110,6 +119,17 @@ class _TransportError(Exception):
 _PRE_SEND_REASONS = (ConnectionRefusedError, socket.gaierror)
 
 
+def encode_multipart_file(filename: str, content: bytes, content_type: str) -> tuple[bytes, str]:
+    """One-part ``file`` form body; returns (body, Content-Type header value)."""
+    boundary = f"mixdog-{uuid.uuid4().hex}"
+    safe_name = filename.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+    head = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n")
+    body = head.encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("ascii")
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
 class NotionClient:
     def __init__(self, token_manager, store=None, base_url: str = DEFAULT_BASE_URL, timeout_sec: float = 30.0, *,
                  opener: Optional[urllib.request.OpenerDirector] = None,
@@ -165,6 +185,131 @@ class NotionClient:
             body["markdown"] = markdown
         return self._request("POST", "/v1/pages", body=body)
 
+    def get_block(self, block_id: str) -> NotionResponse:
+        return self._request("GET", f"/v1/blocks/{normalize_page_id(block_id)}")
+
+    def update_block(self, block_id: str, payload: Mapping[str, Any], *,
+                     max_cooldown_wait_sec: Optional[float] = None) -> NotionResponse:
+        return self._request("PATCH", f"/v1/blocks/{normalize_page_id(block_id)}", body=dict(payload),
+                             max_cooldown_wait_sec=max_cooldown_wait_sec)
+
+    def append_block_children(self, block_id: str, children: list[dict], *,
+                              position: Optional[Mapping[str, Any]] = None) -> NotionResponse:
+        body: dict[str, Any] = {"children": children}
+        if position is not None:
+            body["position"] = dict(position)
+        return self._request("PATCH", f"/v1/blocks/{normalize_page_id(block_id)}/children", body=body)
+
+    def create_file_upload(self, *, filename: Optional[str] = None, content_type: Optional[str] = None,
+                           mode: str = "single_part",
+                           max_cooldown_wait_sec: Optional[float] = None) -> NotionResponse:
+        body = {"mode": mode}
+        if filename is not None:
+            body["filename"] = filename
+        if content_type is not None:
+            body["content_type"] = content_type
+        return self._request("POST", "/v1/file_uploads", body=body, max_cooldown_wait_sec=max_cooldown_wait_sec)
+
+    def send_file_upload(self, file_upload_id: str, filename: str, content: bytes, content_type: str, *,
+                         max_cooldown_wait_sec: Optional[float] = None) -> NotionResponse:
+        data, form_type = encode_multipart_file(filename, content, content_type)
+        path = f"/v1/file_uploads/{urllib.parse.quote(file_upload_id, safe='')}/send"
+        upload_timeout = max(self.timeout_sec, UPLOAD_BASE_TIMEOUT_SEC + len(content) / UPLOAD_MIN_BYTES_PER_SEC)
+        return self._request("POST", path, data=data, content_type=form_type, timeout_sec=upload_timeout,
+                             max_cooldown_wait_sec=max_cooldown_wait_sec)
+
+    # --- signed-URL downloads (no Notion credentials) ---------------------------
+
+    def download_file(self, url: str, dest_path: Path, *, max_bytes: int = 100 * 1024 * 1024,
+                      overwrite: bool = False) -> int:
+        """Stream a pre-signed URL into ``dest_path`` atomically; returns the byte count.
+
+        Without ``overwrite`` an existing file with other content is kept and raises ``FileExistsError``.
+        """
+        dest_path = Path(dest_path)
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+        except FileExistsError:
+            raise NotADirectoryError(f"{dest_path.parent} is not a directory") from None
+        fd, tmp = tempfile.mkstemp(dir=dest_path.parent, prefix=".mixdog-", suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as sink:
+                size = self._download(url, sink, max_bytes)
+            if overwrite:
+                os.replace(tmp, dest_path)
+            elif not dest_path.exists():
+                # Unlike os.replace, Windows rename also refuses a file that appeared after the check.
+                os.rename(tmp, dest_path)
+            elif dest_path.is_file() and filecmp.cmp(tmp, dest_path, shallow=False):
+                os.unlink(tmp)
+            else:
+                raise FileExistsError(f"{dest_path} already exists with different content")
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        return size
+
+    def download_bytes(self, url: str, *, max_bytes: int = 20 * 1024 * 1024) -> bytes:
+        sink = io.BytesIO()
+        self._download(url, sink, max_bytes)
+        return sink.getvalue()
+
+    def _download(self, url: str, sink: BinaryIO, max_bytes: int) -> int:
+        retries_left = MAX_RETRIES
+        while True:
+            try:
+                return self._download_once(url, sink, max_bytes)
+            except NotionAPIError as exc:
+                transient = isinstance(exc, NotionNetworkError) or (exc.status or 0) >= 500
+                if not transient or retries_left == 0:
+                    raise
+            self._sleep(self.retry_backoff_sec * 2 ** (MAX_RETRIES - retries_left))
+            retries_left -= 1
+            sink.seek(0)
+            sink.truncate()
+
+    def _download_once(self, url: str, sink: BinaryIO, max_bytes: int) -> int:
+        parts = urllib.parse.urlsplit(url)
+        # Errors name only host and path: the query string carries the signature.
+        label = f"GET {parts.scheme}://{parts.hostname}{parts.path}"
+        if parts.scheme.lower() not in ("https", "http"):
+            raise NotionAPIError(f"DOWNLOAD_FAILED: {label}: unsupported URL scheme", method="GET")
+        too_large = f"DOWNLOAD_TOO_LARGE: {label} exceeds {max_bytes} bytes"
+        # File names in the path may be unescaped (spaces, non-ASCII).
+        request = urllib.request.Request(urllib.parse.quote(url, safe="%/:=&?~#+!$,;'@()*[]"),
+                                         headers={"User-Agent": USER_AGENT})
+        try:
+            resp = self._opener.open(request, timeout=self.timeout_sec)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise NotionAPIError(f"DOWNLOAD_FAILED: {label} -> HTTP {exc.code}", status=exc.code,
+                                 method="GET") from None
+        except (OSError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", None) or exc
+            raise NotionNetworkError(f"DOWNLOAD_FAILED: {label} ({type(reason).__name__})", method="GET") from None
+        with resp:
+            declared = resp.headers.get("Content-Length")
+            expected = int(declared) if declared and declared.isdigit() else None
+            if expected is not None and expected > max_bytes:
+                raise NotionAPIError(too_large, method="GET")
+            total = 0
+            while True:
+                try:
+                    chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                except (OSError, http.client.HTTPException) as exc:
+                    raise NotionNetworkError(f"DOWNLOAD_FAILED: {label} ({type(exc).__name__})",
+                                             method="GET") from None
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise NotionAPIError(too_large, method="GET")
+                sink.write(chunk)
+        # http.client reports a dropped connection as plain EOF for sized reads.
+        if expected is not None and total != expected:
+            raise NotionNetworkError(f"DOWNLOAD_FAILED: {label} (got {total} of {expected} bytes)", method="GET")
+        return total
+
     # --- cooldown ---------------------------------------------------------------
 
     def _get_blocked_until(self) -> float:
@@ -178,12 +323,13 @@ class NotionClient:
         self._local_blocked_until = max(self._local_blocked_until, until)
         return self._local_blocked_until
 
-    def _await_cooldown(self, method: str, path: str) -> None:
+    def _await_cooldown(self, method: str, path: str, max_cooldown_wait_sec: Optional[float] = None) -> None:
+        max_wait = self.max_cooldown_wait_sec if max_cooldown_wait_sec is None else max_cooldown_wait_sec
         while True:
             remaining = self._get_blocked_until() - self._clock()
             if remaining <= 0:
                 return
-            if remaining > self.max_cooldown_wait_sec:
+            if remaining > max_wait:
                 raise RateLimitedError(
                     f"RATE_LIMITED(retry_after={remaining:.1f}s): Notion API cooldown active; retry later.",
                     retry_after=remaining, status=429, code="rate_limited", method=method, path=path)
@@ -191,10 +337,11 @@ class NotionClient:
 
     # --- transport ----------------------------------------------------------------
 
-    def _send(self, method: str, url: str, headers: dict, data: Optional[bytes]) -> tuple[int, dict, bytes]:
+    def _send(self, method: str, url: str, headers: dict, data: Optional[bytes],
+              timeout_sec: Optional[float] = None) -> tuple[int, dict, bytes]:
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+            with self._opener.open(req, timeout=self.timeout_sec if timeout_sec is None else timeout_sec) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as exc:
             try:
@@ -217,14 +364,17 @@ class NotionClient:
                                   status=401, code="unauthorized", method=method, path=path) from None
 
     def _request(self, method: str, path: str, *, query: Optional[Mapping[str, str]] = None,
-                 body: Optional[Any] = None) -> NotionResponse:
+                 body: Optional[Any] = None, data: Optional[bytes] = None,
+                 content_type: str = "application/json; charset=utf-8", timeout_sec: Optional[float] = None,
+                 max_cooldown_wait_sec: Optional[float] = None) -> NotionResponse:
         url = self.base_url + path + ("?" + urllib.parse.urlencode(query) if query else "")
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         retries_left = MAX_RETRIES
         rate_limit_hits = 0
         auth_retried = False
         while True:
-            self._await_cooldown(method, path)
+            self._await_cooldown(method, path, max_cooldown_wait_sec)
             token = self._token(method, path)
             headers = {
                 "Authorization": f"Bearer {token}",
@@ -233,9 +383,9 @@ class NotionClient:
                 "User-Agent": USER_AGENT,
             }
             if data is not None:
-                headers["Content-Type"] = "application/json; charset=utf-8"
+                headers["Content-Type"] = content_type
             try:
-                status, resp_headers, raw = self._send(method, url, headers, data)
+                status, resp_headers, raw = self._send(method, url, headers, data, timeout_sec)
             except _TransportError as exc:
                 if (method == "GET" or not exc.sent) and retries_left > 0:
                     self._sleep(self.retry_backoff_sec * 2 ** (MAX_RETRIES - retries_left))
